@@ -732,6 +732,50 @@ static std::vector<std::map<std::pair<coord_t, coord_t>, coord_t>> contoured_hei
     return heights;
 }
 
+TEST_CASE("Z contouring keeps full layers where one part of an object stands on another", "[PrintObject][Regression]")
+{
+    // Two boxes of one object, one on the other. The joint is 0.07 mm above a layer line, so the slicing
+    // plane of Z contouring (layer bottom + 0.05 mm) still cuts the lower box in that layer. The face
+    // between the boxes is inside the object: no line may be lowered to it.
+    const double layer_height = 0.2, joint_z = 5.07, upper_height = 5.;
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({
+        { "zaa_enabled", "1" },
+        { "zaa_min_z", "0.05" },
+        { "layer_height", "0.2" },
+        { "initial_layer_print_height", "0.2" },
+    });
+
+    Print        print;
+    Model        model;
+    ModelObject *object = model.add_object();
+    object->add_volume(make_cube(20, 20, joint_z));
+    TriangleMesh upper = make_cube(20, 20, upper_height);
+    upper.translate(0.f, 0.f, float(joint_z));
+    object->add_volume(std::move(upper));
+    object->add_instance()->set_offset(Vec3d(100., 100., 0.));
+    object->ensure_on_bed();
+    print.auto_assign_extruders(object);
+    print.apply(model, config);
+    print.validate();
+    print.set_status_silent();
+    print.process();
+    REQUIRE(print.objects().size() == 1);
+
+    // The boxes have vertical walls and flat tops: only the top of the upper box has a surface to follow.
+    const PrintObject &print_object = *print.objects().front();
+    const auto         heights      = contoured_heights(print_object);
+    size_t             layers_below_top = 0;
+    for (size_t layer_idx = 0; layer_idx < heights.size(); ++layer_idx) {
+        if (print_object.get_layer(int(layer_idx))->print_z > joint_z + upper_height - 2. * layer_height)
+            continue;
+        INFO("layer " << layer_idx << " at " << print_object.get_layer(int(layer_idx))->print_z);
+        CHECK(heights[layer_idx].empty());
+        ++layers_below_top;
+    }
+    CHECK(layers_below_top > size_t(joint_z / layer_height));
+}
+
 TEST_CASE("Z contouring follows the surface of each instance as it is turned", "[PrintObject]")
 {
     // Two instances of a box with a sloped top, the second turned a quarter turn about Z: its top slopes
