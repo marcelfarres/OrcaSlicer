@@ -37,6 +37,31 @@ static double slope_from_normal(const Eigen::Vector3d& normal)
 	return angle_rad;
 }
 
+// The mesh holds every part of the object, each with its own closed shell. Where one part stands on another, the
+// face between them is inside the object: a point just above it is still inside material. Contouring a line down
+// to such a face prints the layer thin, and the next layer then has a full layer of plastic for a larger gap and
+// does not bond.
+// A point is inside material when a ray from it leaves more shells than it enters. The nearest hit alone does not
+// tell: where two parts meet, two faces are at the same height and either can come first.
+static bool object_continues_above(const sla::IndexedMesh &mesh, const sla::IndexedMesh::hit_result &hit)
+{
+    static constexpr double step_over_face = 1e-3; // mm, above the faces of both parts
+    static constexpr double same_face      = 1e-6; // mm, a face met on the edge of two of its triangles
+    int    left = 0, last_side = 0;
+    double last_distance = -1.;
+    for (const sla::IndexedMesh::hit_result &next : mesh.query_ray_hits(hit.position() + Vec3d(0., 0., step_over_face), {0., 0., 1.})) {
+        if (!next.is_hit() || std::abs(next.normal().z()) < EPSILON)
+            continue;
+        const int side = next.is_inside() ? 1 : -1; // 1: the ray leaves a shell here
+        if (side == last_side && next.distance() - last_distance < same_face)
+            continue;
+        left += side;
+        last_side     = side;
+        last_distance = next.distance();
+    }
+    return left > 0;
+}
+
 static bool contour_extrusion_path(LayerRegion *region, const sla::IndexedMesh &mesh, ExtrusionPath &path)
 {
     if (path.role() != erTopSolidInfill && path.role() != erIroning && path.role() != erExternalPerimeter && path.role() != erPerimeter) {
@@ -93,7 +118,10 @@ static bool contour_extrusion_path(LayerRegion *region, const sla::IndexedMesh &
 				min_down = -(height + 0.1);
 			}
 
-            if (is_perimeter(path.role()) && hit_up.is_hit()) {
+            if (hit_up.is_hit() && d >= -height && d <= max_up + 0.03 && object_continues_above(mesh, hit_up)) {
+                // the joint of two parts, not a top surface: leave the point on the layer
+                d = 0;
+            } else if (is_perimeter(path.role()) && hit_up.is_hit()) {
 				const Vec3d &normal = hit_up.normal();
                 double slope_rad     = slope_from_normal(normal);
                 double slope_degrees = slope_rad * 180.0 / M_PI;
